@@ -76,6 +76,9 @@ button.danger.armed{background:var(--red);color:#fff}
 .actions{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px}
 .msg{display:flex;gap:8px;align-items:flex-start;border-top:1px dashed var(--line);padding:8px 0 0;margin-top:8px;font-size:14px}
 .msg .t{flex:1;min-width:0;white-space:pre-wrap;word-break:break-word}
+.msg.reply{display:block;background:#1a0e0e;border:1px solid var(--line);border-radius:10px;padding:8px 10px;margin-inline-start:18px}
+.msg.reply .rfoot{display:flex;align-items:center;justify-content:space-between;margin-top:6px}
+.msg .rlabel{display:block;color:var(--red);font-size:12px;margin-bottom:2px}
 .seen{font-size:12px;white-space:nowrap}
 .seen.y{color:var(--green)} .seen.n{color:var(--muted)}
 .empty{color:var(--muted);text-align:center;padding:18px}
@@ -515,8 +518,14 @@ function render(){
   const IN=Object.entries(DATA.inbox).sort((a,b)=>(b[1].ts||0)-(a[1].ts||0));
   const unread=IN.filter(([k,m])=>!m.read).length;
   $("#unread").textContent=unread; $("#unread").hidden=!unread;
+  // ردودك على كلّ رسالة: ما أرسلته لنفس الشخص بعد رسالته وقبل رسالته التالية
+  const nextTs={};
+  IN.forEach(([k,m])=>{ const later=IN.filter(([k2,m2])=>m2.dev===m.dev&&(m2.ts||0)>(m.ts||0)).map(([,m2])=>m2.ts||0); nextTs[k]=later.length?Math.min(...later):Infinity; });
   $("#inbox").innerHTML=IN.length?IN.map(([k,m])=>{
     const u=DATA.users[m.dev]||{}, banned=(DATA.cmds[m.dev]||{}).ban&&DATA.cmds[m.dev].ban.until>now;
+    const seenR=DATA.seen[m.dev]||{};
+    const replies=Object.entries((DATA.cmds[m.dev]||{}).msgs||{})
+      .filter(([rk,r])=>(r.ts||0)>=(m.ts||0)&&(r.ts||0)<nextTs[k]).sort((a,b)=>(a[1].ts||0)-(b[1].ts||0));
     return `<div class="user ${m.read?"":"unread"}">
       <div class="top"><span class="id">${esc(m.short||String(m.dev).slice(0,6))}</span>
         ${m.read?"":'<span class="chip ban">جديدة</span>'}
@@ -524,6 +533,9 @@ function render(){
       ${u.gname?`<div style="font-weight:600">${esc(u.gname)}</div>`:""}
       <div class="meta">${esc(m.model||u.model||"?")} · نسخة ${esc(m.version||u.version||"?")} · ${ago(m.ts)}</div>
       <div class="msg" style="border:0;padding-top:4px"><div class="t">${esc(m.text)}</div></div>
+      ${replies.map(([rk,r])=>`<div class="msg reply"><div class="t"><span class="rlabel">ردّك · ${ago(r.ts)}</span>${esc(r.text)}</div>
+        <div class="rfoot"><span class="seen ${seenR[rk]?"y":"n"}">${seenR[rk]?"✓ وصلت":"⏳ لم تصل"}</span>
+        <button class="small" data-act="delreply" data-id="${esc(m.dev)}" data-k="${esc(rk)}">حذف</button></div></div>`).join("")}
       <div class="actions">
         <button class="small primary" data-act="reply" data-id="${esc(m.dev)}" data-k="${esc(k)}">رد</button>
         ${DATA.users[m.dev]?`<button class="small" data-act="info" data-id="${esc(m.dev)}">فحص</button>`:""}
@@ -673,6 +685,7 @@ $("#inbox").onclick=e=>{
   if(act==="ban") openSheet("ban",id);
   if(act==="info") openSheet("info",id);
   if(act==="read") run(async()=>{ await db("PATCH","/inbox/"+k,{read:true}); await loadAll(); });
+  if(act==="delreply") run(async()=>{ await db("DELETE","/cmds/"+id+"/msgs/"+k); await db("DELETE","/seen/"+id+"/"+k); await loadAll(); },"تم الحذف");
   if(act==="delin") run(async()=>{ await db("DELETE","/inbox/"+k); await loadAll(); },"تم الحذف");
 };
 $("#bList").onclick=e=>{
