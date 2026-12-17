@@ -474,6 +474,9 @@ async function startNewSeason(){
 /* ---------- العرض ---------- */
 function render(){
   const now=Date.now(), U=DATA.users, ids=Object.keys(U);
+  // الرسالة التي أُرسلت بعد أوّل رسالة من الشخص هي ردّ: تظهر في «الوارد» فقط
+  const firstIn={};
+  Object.values(DATA.inbox).forEach(m=>{ if(m&&m.dev) firstIn[m.dev]=Math.min(firstIn[m.dev]??Infinity, m.ts||0); });
   const minV=DATA.config.min_version||"";
   $("#stUsers").textContent=ids.length;
   $("#stToday").textContent=ids.filter(i=>now-(U[i].last_seen||0)<86400000).length;
@@ -488,7 +491,7 @@ function render(){
     const u=U[i], c=DATA.cmds[i]||{}, banned=c.ban&&c.ban.until>now;
     const online=isOnline(u,now);
     const old=minV && u.version && cmpVer(u.version,minV)<0;
-    const msgs=Object.entries(c.msgs||{}).sort((a,b)=>(b[1].ts||0)-(a[1].ts||0));
+    const msgs=Object.entries(c.msgs||{}).filter(([k,m])=>!((m.ts||0)>=(firstIn[i]??Infinity))).sort((a,b)=>(b[1].ts||0)-(a[1].ts||0));
     const seen=DATA.seen[i]||{};
     const tp=tamper(u), others=sameAccount(i).length;
     return `<div class="user">
