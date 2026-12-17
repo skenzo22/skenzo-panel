@@ -266,19 +266,32 @@ function ago(ms){
   if(d<86400) return "قبل "+Math.floor(d/3600)+" س"; return "قبل "+Math.floor(d/86400)+" يوم";
 }
 function left(ms){ const m=Math.ceil((ms-Date.now())/60000); if(m>525600) return "دائم"; if(m>=1440) return Math.floor(m/1440)+" يوم"; if(m>=60) return Math.floor(m/60)+" س"; return m+" د"; }
+// طلب شبكة بمهلة: إن علِق الاتصال (يحدث في الهاتف بعد الرجوع للصفحة) نقطعه بدل الانتظار للأبد
+const readCtl=new Set();                          // القراءات الجارية، لنقطعها كلّها عند الفشل
+async function tfetch(url, opt, ms){
+  const ac=new AbortController(), t=setTimeout(()=>ac.abort(), ms||12000);
+  if(opt&&opt.method==="GET") readCtl.add(ac);
+  try{ return await fetch(url, Object.assign({}, opt, {signal:ac.signal, cache:"no-store"})); }
+  catch(e){ throw new Error(e.name==="AbortError"?"انتهت مهلة الاتصال":"تعذر الاتصال بالإنترنت"); }
+  finally{ clearTimeout(t); readCtl.delete(ac); }
+}
+function abortReads(){
+  while(readQ.length) readQ.shift().rej(new Error("أُلغي"));   // ما ينتظر في الطابور لا يخرج أصلًا
+  readCtl.forEach(c=>c.abort()); readCtl.clear();
+}
 function cmpVer(a,b){ const x=String(a).split("."),y=String(b).split("."); for(let i=0;i<Math.max(x.length,y.length);i++){ const p=parseInt(x[i]||0)||0,q=parseInt(y[i]||0)||0; if(p!==q) return p<q?-1:1;} return 0; }
 
 /* ---------- تسجيل الدخول (Firebase Auth REST) ---------- */
 const AUTH_ERR = {EMAIL_NOT_FOUND:"الإيميل غير موجود",INVALID_PASSWORD:"كلمة السر خاطئة",INVALID_LOGIN_CREDENTIALS:"الإيميل أو كلمة السر خاطئة",USER_DISABLED:"الحساب معطّل",TOO_MANY_ATTEMPTS_TRY_LATER:"محاولات كثيرة، انتظر قليلاً"};
 async function signIn(e, p){
-  const r = await fetch("https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key="+CFG.apiKey,
+  const r = await tfetch("https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key="+CFG.apiKey,
     {method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({email:e,password:p,returnSecureToken:true})});
   const j = await r.json();
   if(!r.ok){ const code=(j.error&&j.error.message||"").split(" ")[0]; throw new Error(AUTH_ERR[code]||code||"فشل الدخول"); }
   setTokens(j.idToken, j.refreshToken, +j.expiresIn, j.email);
 }
 async function refresh(){
-  const r = await fetch("https://securetoken.googleapis.com/v1/token?key="+CFG.apiKey,
+  const r = await tfetch("https://securetoken.googleapis.com/v1/token?key="+CFG.apiKey,
     {method:"POST",headers:{"Content-Type":"application/x-www-form-urlencoded"},body:"grant_type=refresh_token&refresh_token="+encodeURIComponent(refreshTok)});
   const j = await r.json();
   if(!r.ok) throw new Error("انتهت الجلسة، سجّل الدخول من جديد");
@@ -291,8 +304,18 @@ function setTokens(id, rt, sec, em){
 async function token(){ if(!idToken || Date.now()>tokenExp) await refresh(); return idToken; }
 
 /* ---------- قاعدة البيانات (REST) ---------- */
+// المتصفّح يفتح 6 اتصالات فقط لكلّ موقع؛ إن علقت كلّها لم يعد أيّ طلب يخرج.
+// لذلك نسمح بأربع قراءات معًا فقط، ويبقى مكان دائم للإرسال (الردّ، الحظر، الحذف)
+let readsNow=0; const readQ=[];
+async function readSlot(){ if(readsNow<4){ readsNow++; return; } await new Promise((res,rej)=>readQ.push({res,rej})); readsNow++; }
+function readDone(){ readsNow--; const n=readQ.shift(); if(n) n.res(); }
 async function db(method, path, body){
-  const r = await fetch(CFG.db+path+".json?auth="+encodeURIComponent(await token()),
+  if(method!=="GET") return dbReq(method, path, body);
+  await readSlot();
+  try{ return await dbReq(method, path, body); } finally{ readDone(); }
+}
+async function dbReq(method, path, body){
+  const r = await tfetch(CFG.db+path+".json?auth="+encodeURIComponent(await token()),
     {method, headers:{"Content-Type":"application/json"}, body: body===undefined?undefined:JSON.stringify(body)});
   const t = await r.text();
   if(!r.ok){
@@ -303,9 +326,30 @@ async function db(method, path, body){
 }
 const TS = {".sv":"timestamp"};
 
-async function loadAll(){
-  try{ await loadAllInner(); $("#loadErr").hidden=true; }
-  catch(e){ $("#loadErr").textContent="تعذر تحميل البيانات: "+e.message; $("#loadErr").hidden=false; throw e; }
+let loading=null, loadedOnce=false;
+// تحميل يدويّ (زرّ التحديث أو إعادة المحاولة): نقطع أيّ تحميل عالق ونبدأ من جديد
+async function reloadNow(){
+  if(loading){ abortReads(); try{ await loading; }catch(e){} }
+  return loadAll();
+}
+function loadAll(){
+  if(loading) return loading;                      // تحميل جارٍ: لا نبدأ آخر فوقه
+  loading=(async()=>{
+    if(!loadedOnce) $("#updated").textContent="جارٍ تحميل البيانات…";
+    let err=null;
+    for(let i=0;i<2;i++){                          // محاولتان قبل إظهار الخطأ
+      try{ await loadAllInner(); $("#loadErr").hidden=true; loadedOnce=true; return; }
+      catch(e){ err=e; abortReads(); if(/الجلسة|صلاحية/.test(e.message)) break; await new Promise(r=>setTimeout(r,1500)); }
+    }
+    $("#loadErr").innerHTML=esc("تعذر تحميل البيانات: "+err.message)+' <button class="small" id="retryLoad" style="margin-inline-start:8px">إعادة المحاولة</button>';
+    $("#loadErr").hidden=false;
+    abortReads();
+    $("#retryLoad").onclick=()=>reloadNow().catch(()=>{});
+    if(!loadedOnce) $("#updated").textContent="";
+    throw err;
+  })();
+  loading.finally(()=>{ loading=null; }).catch(()=>{});
+  return loading;
 }
 async function loadAllInner(){
   const [users,cmds,seen,broadcast,bseen,config,inbox,seasons] = await Promise.all(
@@ -499,11 +543,13 @@ document.querySelectorAll(".tabs button").forEach(b=>b.onclick=()=>{
 $("#search").oninput=render;
 $("#refreshBtn").onclick=async()=>{
   const b=$("#refreshBtn"); b.disabled=true; b.classList.add("spin");
-  await run(loadAll,"تم التحديث");
-  b.disabled=false; b.classList.remove("spin");
+  try{ await run(reloadNow,"تم التحديث"); }
+  finally{ b.disabled=false; b.classList.remove("spin"); }
 };
 // تحديث تلقائي كل 30 ثانية أثناء فتح اللوحة (لا يقاطع نافذة رسالة مفتوحة)
 setInterval(()=>{ if(idToken && $("#sheet").hidden && document.visibilityState==="visible") loadAll().catch(()=>{}); }, 30000);
+// عند الرجوع إلى الصفحة من الخلفية نحدّث فورًا
+document.addEventListener("visibilitychange",()=>{ if(document.visibilityState==="visible" && idToken && $("#sheet").hidden) loadAll().catch(()=>{}); });
 
 async function run(fn, okMsg){
   try{ await fn(); if(okMsg) toast(okMsg); }
@@ -664,7 +710,12 @@ $("#logoutBtn").onclick=logout;
 (async()=>{
   const rt=load("sk_rt"); email=load("sk_email")||"";
   if(email) $("#email").value=email;
-  if(rt){ refreshTok=rt; try{ await refresh(); await enter(); }catch(e){ logout(); } }
+  if(rt){
+    refreshTok=rt;
+    try{ await refresh(); }
+    catch(e){ if(/الجلسة/.test(e.message)){ logout(); return; } }   // انقطاع شبكة: نبقى داخلين ونعيد المحاولة
+    await enter();
+  }
 })();
 </script>
 </body>
