@@ -135,7 +135,7 @@ button.danger.armed{background:var(--red);color:#fff}
       <button data-tab="broadcast">رسالة للكل</button>
       <button data-tab="update">التحديث</button>
       <button data-tab="seasons">المواسم</button>
-      <button data-tab="bans">المحظورون<span class="badge" id="banCount" hidden>0</span></button>
+      <button data-tab="bans">المحظورون</button>
     </div>
 
     <!-- قائمة المحظورين -->
@@ -372,6 +372,14 @@ function tamper(u){
   if(c.orig_sig && u.sig && u.sig!==c.orig_sig) out.push("التوقيع");
   return out;
 }
+// متصل: النسخة الجديدة ترسل online (true عند فتح اللعبة، false عند الخروج) ونبضة كلّ دقيقة.
+// النسخ القديمة لا ترسله، فنبقى على تقدير «ظهر في آخر 5 دقائق».
+function isOnline(u,now){
+  const ago=now-(u.last_seen||0);
+  if(u.online===true) return ago<150000;      // نبضتان فائتتان = خرج دون أن يُبلغ (انقطع النت أو أُغلق الهاتف)
+  if(u.online===false) return false;
+  return ago<5*60000;
+}
 function fmtDate(ms){ return ms? new Date(ms).toLocaleString("ar-TN",{year:"numeric",month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit"}) : "—"; }
 function sameAccount(id){
   const u=DATA.users[id]; if(!u||!u.gid) return [];
@@ -475,7 +483,7 @@ function render(){
   if(!list.length){ box.innerHTML='<div class="empty">'+(ids.length?"لا نتائج للبحث":"لا يوجد مستخدمون بعد. سيظهرون هنا بعد أول فتح للنسخة الجديدة من المود.")+'</div>'; }
   else box.innerHTML=list.map(i=>{
     const u=U[i], c=DATA.cmds[i]||{}, banned=c.ban&&c.ban.until>now;
-    const online=now-(u.last_seen||0)<5*60000;
+    const online=isOnline(u,now);
     const old=minV && u.version && cmpVer(u.version,minV)<0;
     const msgs=Object.entries(c.msgs||{}).sort((a,b)=>(b[1].ts||0)-(a[1].ts||0));
     const seen=DATA.seen[i]||{};
@@ -534,7 +542,6 @@ function render(){
 
   // المحظورون الآن: الأقرب انتهاءً أوّلًا
   const BN=Object.entries(DATA.cmds).filter(([i,c])=>c&&c.ban&&c.ban.until>now).sort((a,b)=>a[1].ban.until-b[1].ban.until);
-  $("#banCount").textContent=BN.length; $("#banCount").hidden=!BN.length;
   $("#bans").innerHTML=BN.length?BN.map(([i,c])=>{
     const u=U[i];
     return `<div class="user">
